@@ -1,0 +1,218 @@
+#include <LiquidCrystal.h>
+#include <DHT.h>
+#include <TinyGPS++.h>
+#include "HX711.h"
+LiquidCrystal lcd(8, 9, 4, 5, 6, 7);
+#define DHTPIN 3
+#define DHTTYPE DHT22
+DHT dht(DHTPIN, DHTTYPE);
+TinyGPSPlus gps;
+HX711 scale;
+#define DT A1
+#define SCK A0
+#define GAS A2
+#define MAGNETIC 12
+#define BUZZER 13
+String ssid = "\"wifi008\"";
+String pass = "\"12345678\"";
+String tcp = "\"TCP\"";
+String remoteip = "\"iot-projects.eweb.org.in\"";
+String portnum = "80";
+String card = "";
+String validCard = "510053F300F1";
+bool authorizedAccess = false;
+bool doorOpenedAfterCard = false;
+unsigned long lastDisplay = 0;
+int displayMode = 0;
+float temp = 0, hum = 0;
+int gas = 0;
+float weight = 0;
+int intruder = 0;
+float lat = 0.0, lon = 0.0;
+void setup()
+{
+  Serial.begin(9600);     // Debug
+  Serial1.begin(9600);    // RFID
+  Serial2.begin(9600);    // GPS
+  Serial3.begin(115200);  // ESP
+
+  lcd.begin(16, 2);
+  dht.begin();
+
+  pinMode(MAGNETIC, INPUT_PULLUP);
+  pinMode(BUZZER, OUTPUT);
+
+  scale.begin(DT, SCK);
+  scale.set_scale(524362);
+  scale.tare();
+
+  lcd.print("System Ready");
+  delay(2000);
+  lcd.clear();
+  sendData("AT\r\n",2000);
+  sendData("AT+CWMODE=1\r\n",2000);
+  sendData("AT+CIPMUX=0\r\n",2000);
+  lcd.print("WiFi Connected");
+  delay(2000);
+  lcd.clear();
+}
+void loop()
+{
+  // 🔥 GPS READ FIX (VERY IMPORTANT)
+  unsigned long start = millis();
+  while (millis() - start < 1000)
+  {
+    while (Serial2.available())
+    {
+      char c = Serial2.read();
+      gps.encode(c);
+      Serial.write(c); // debug GPS data
+    }
+  }
+
+  bool gpsValid = gps.location.isUpdated();
+
+  if (gpsValid)
+  {
+    lat = gps.location.lat();
+    lon = gps.location.lng();
+ delay(2000);
+  }
+  if (Serial1.available())
+  {
+    card = "";
+    delay(50);
+
+    while (Serial1.available())
+    {
+      char c = Serial1.read();
+      if (c != '\n' && c != '\r')
+        card += c;
+    }
+
+    card.trim();
+    lcd.clear();
+
+    if (card == validCard)
+    {
+      authorizedAccess = true;
+      doorOpenedAfterCard = false;
+
+      lcd.print("AUTHORIZED");
+      lcd.setCursor(0, 1);
+      lcd.print("OPEN DOOR");
+     
+    }
+    else
+    {
+      lcd.print("INVALID CARD");
+      digitalWrite(BUZZER, HIGH);
+     
+      digitalWrite(BUZZER, LOW);
+    }
+    lcd.clear();
+  }
+ 
+  int doorState = digitalRead(MAGNETIC);
+  intruder = 0;
+
+  if (doorState == HIGH && authorizedAccess)
+    doorOpenedAfterCard = true;
+
+  if (doorState == LOW && doorOpenedAfterCard)
+  {
+    authorizedAccess = false;
+    doorOpenedAfterCard = false;
+  }
+
+  if (doorState == HIGH && !authorizedAccess)
+  {
+    intruder = 1;
+    lcd.clear();
+    lcd.print("INTRUDER ALERT!");
+    digitalWrite(BUZZER, HIGH);
+  }
+  else
+  {
+    digitalWrite(BUZZER, LOW);
+  }
+  temp = dht.readTemperature();
+  hum = dht.readHumidity();
+  gas = analogRead(GAS);
+
+  weight = scale.get_units(5);
+  if (weight < 0) weight = 0;
+
+  if (millis() - lastDisplay > 2000 && intruder == 0)
+  {
+    lastDisplay = millis();
+    lcd.clear();
+
+    switch (displayMode)
+    {
+      case 0:
+        lcd.print("Temp:");
+        lcd.print(temp);
+        lcd.setCursor(0, 1);
+        lcd.print("Hum:");
+        lcd.print(hum);
+        break;
+
+      case 1:
+        lcd.print("Weight:");
+        lcd.print(weight);
+        lcd.setCursor(0, 1);
+        lcd.print("Gas:");
+        lcd.print(gas);
+        break;
+
+      case 2:
+        if (gpsValid)
+        {
+          lcd.print("Lat:");
+          lcd.print(lat, 6);
+          lcd.setCursor(0, 1);
+          lcd.print("Lon:");
+          lcd.print(lon, 6);
+        }
+        else
+        {
+          lcd.print("GPS Searching");
+        }
+        break;
+    }
+
+    displayMode++;
+    if (displayMode > 2) displayMode = 0;
+  }
+  sendToESP();
+delay(2000);
+}
+
+void sendToESP()
+{
+  sendData("AT+CIPSTART=\"TCP\",\"iot-projects.eweb.org.in\",80\r\n",3000);
+
+  String data = "GET /TEC/bridge/update.php?";
+  data += "a=" + String(intruder);
+  data += "&b=" + String(temp);
+  data += "&c=" + String(hum);
+  data += "&d=" + String(gas);
+  data += "&e=" + String(weight);
+  data += "&f=" + String(lat,6);
+  data += "&g=" + String(lon,6);
+  data += " HTTP/1.1\r\n";
+  data += "Host: iot-projects.eweb.org.in\r\n";
+  data += "Connection: close\r\n\r\n";
+
+  sendData("AT+CIPSEND=" + String(data.length()) + "\r\n",2000);
+
+  delay(500);
+
+  Serial3.print(data);
+
+  delay(2000);
+
+  sendData("AT+CIPCLOSE\r\n",1000);
+}
+
